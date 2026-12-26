@@ -347,11 +347,10 @@ bool prepare(const game::Song& song, game::Mode mode, uint16_t* art) {
     return true;
 }
 
-void play() {
-    if (!armed) return;
+bool play() {
+    if (!armed) return false;
     armed = false;
-    if (!M5.Speaker.playRaw(pcm, samples, rate, false, repeats, channel))
-        Serial.println("[media] audio queue failed");
+    return M5.Speaker.playRaw(pcm, samples, rate, false, repeats, channel);
 }
 
 void stop() {

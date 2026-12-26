@@ -33,9 +33,10 @@ public:
         return media::prepare(song, mode, art);
     }
 
-    void sound(bool play) override {
-        if (play) media::play();
-        else media::stop();
+    bool sound(bool play) override {
+        if (play) return media::play();
+        media::stop();
+        return true;
     }
 };
 

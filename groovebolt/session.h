@@ -9,7 +9,8 @@ namespace game {
 enum class Kind : int32_t { Setup, Ready, Prepare, Probe, Reply, Arm, Armed, Answer, Timeout, Results, Final, Beat };
 
 struct Packet {
-    uint32_t version = 0x47420101;
+    static constexpr uint32_t protocol = 0x47420101;
+    uint32_t version = protocol;
     Kind kind = Kind::Beat;
     int32_t serial = 0;
     int32_t data[8] = {};
@@ -26,7 +27,7 @@ public:
     virtual int64_t now() = 0; // monotonic milliseconds on this device
     virtual bool send(const Packet& packet, const uint16_t* art) = 0;
     virtual bool load(const Song& song, Mode mode, uint16_t* art) = 0;
-    virtual void sound(bool play) = 0;
+    virtual bool sound(bool play) = 0;
 };
 
 class Session {
@@ -52,7 +53,7 @@ private:
     int64_t probeSent = 0, bestRtt = 0, offset = 0;
 
     void send(Packet& p);
-    void setup(const std::string& status = {});
+    void setup();
     void prepare();
     void probe();
     void countdown(int64_t when);

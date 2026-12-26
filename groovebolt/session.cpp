@@ -1,12 +1,11 @@
 #include "session.h"
 
 #include <algorithm>
-#include <cstring>
 
 namespace game {
 
 bool Packet::valid() const {
-    if (version != Packet{}.version || kind < Kind::Setup || kind > Kind::Beat) return false;
+    if (version != protocol || kind < Kind::Setup || kind > Kind::Beat) return false;
     for (auto& field : fields)
         if (field[sizeof(field) - 1]) return false;
     return true;
@@ -43,23 +42,23 @@ void Session::send(Packet& p) {
     if (!io.send(p, p.kind == Kind::Prepare ? pixels : nullptr)) lost("Connection lost. Join again.");
 }
 
-void Session::setup(const std::string& status) {
+void Session::setup() {
     ++serial;
     auto& v = view;
     v.scene = Scene::Setup;
     v.ready = false;
-    v.status = status;
+    v.status.clear();
     v.demo = !songs.empty() && songs.front().mediaId < 0;
     v.available = eligible(songs, v.config);
     v.scores[0] = v.scores[1] = 0;
     dirty = true;
-    Packet p{Packet{}.version, Kind::Setup};
+    Packet p;
+    p.kind = Kind::Setup;
     p.data[0] = v.config.era;
     p.data[1] = v.config.genre;
     p.data[2] = v.config.modes;
     p.data[3] = v.available;
     p.data[4] = v.demo;
-    p.set(0, status);
     send(p);
 }
 
@@ -157,7 +156,7 @@ void Session::receive(const Packet& p) {
             return lost("Invalid room settings.");
         serial = p.serial;
         v.scene = Scene::Setup;
-        v.status = p.fields[0];
+        v.status.clear();
         v.config = {d[0], d[1], d[2]};
         v.available = d[3];
         v.demo = d[4];
@@ -325,7 +324,7 @@ void Session::tick() {
         if (v.elapsedMs < 0) return;
         if (v.elapsedMs > 100) return lost("Start missed. Rejoin to sync.");
         v.scene = Scene::Playing;
-        if (!v.guest) io.sound(true);
+        if (!v.guest && !io.sound(true)) return lost("Audio did not start. Round cancelled.");
         dirty = true;
     }
     bool end = v.elapsedMs >= v.prompt.durationMs;

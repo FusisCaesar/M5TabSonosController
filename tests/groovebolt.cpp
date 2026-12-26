@@ -71,7 +71,7 @@ void scoring() {
 
 struct MockTablet : Device {
     int64_t clock = 0;
-    bool playing = false, canLoad = true;
+    bool playing = false, canLoad = true, canPlay = true;
     std::deque<Packet> sent;
     uint16_t art[artSize * artSize]{};
     int64_t now() override { return clock; }
@@ -81,7 +81,10 @@ struct MockTablet : Device {
         return true;
     }
     bool load(const Song&, Mode, uint16_t*) override { return canLoad; }
-    void sound(bool play) override { playing = play; }
+    bool sound(bool play) override {
+        playing = play && canPlay;
+        return !play || playing;
+    }
     void deliver(Session& receiver) {
         while (!sent.empty()) {
             auto p = sent.front();
@@ -146,16 +149,23 @@ void match() {
             assert(g.view.typed == "SU");
             g.input({Action::Submit}, pair.b.clock, 0);
         } else if (i != 2) {
-            g.input({Action::Pick, 0}, pair.b.clock, 0);
+            int pick = 0;
+            if (i == 0) {
+                for (const auto& song : library)
+                    if (g.view.prompt.hint == song.artist && song.genre == 1)
+                        pick = (song.year % 10 + 1) / 3;
+            }
+            g.input({Action::Pick, pick}, pair.b.clock, 0);
             // Guest tapped first, but its packet arrives after the host's tap.
             pair.a.clock += 200;
             pair.b.clock += 200;
-            h.input({Action::Pick, 0}, pair.a.clock, 0);
+            h.input({Action::Pick, pick}, pair.a.clock, 0);
             assert(g.view.answers[0].elapsedMs == -1);
         }
         for (int n = 0; n < 320 && g.view.scene != Scene::Results; ++n) pair.step(100);
         assert(h.view.scene == Scene::Results && g.view.scene == Scene::Results);
         assert(!pair.a.playing && g.view.solution == h.view.solution);
+        if (i == 0) assert(g.view.answers[0].points == 100 && g.view.answers[1].points == 125);
         if (i == 2) assert(!g.view.answers[0].points && !g.view.answers[1].points);
         for (int team : {0, 1}) {
             assert(g.view.scores[team] == h.view.scores[team]);
@@ -194,6 +204,13 @@ void failures() {
     device.canLoad = false;
     solo.input({Action::Next}, device.clock, 0);
     assert(solo.view.scene == Scene::Lost);
+    device.canLoad = true;
+    device.canPlay = false;
+    solo.connected(false, true, device.art);
+    solo.input({Action::Start}, device.clock, 0);
+    device.clock += 3000;
+    solo.tick();
+    assert(solo.view.scene == Scene::Lost && !solo.view.scores[0]);
 }
 
 int main() {
