@@ -1,5 +1,6 @@
 #include "services.h"
 
+#include "catalog_parse.h"
 #include "sonos.h"
 
 #include <ArduinoJson.h>
@@ -168,9 +169,9 @@ int https(const char* url, const char* method, const char* contentType, const ch
         Body body;
         body.buf = httpBuf;
         body.cap = HTTP_CAP;
-        http.writeToStream(&body);
+        int received = http.writeToStream(&body);
         httpBuf[body.n < HTTP_CAP ? body.n : HTTP_CAP - 1] = 0;
-        if (got) *got = body.n;
+        if (got) *got = received >= 0 && (size_t)received == body.n ? body.n : 0;
     }
     http.end();
     return code;
@@ -983,7 +984,109 @@ void probe() {
     }
 }
 
+bool catalogGet(const std::string& url, std::string& error) {
+    if (!mu || !httpBuf) error = "Spotify unavailable. Restart the tablet.";
+    else if (!spotifySignedIn()) error = "Sign in to Spotify on the controller.";
+    else if (spotifyGet(url.c_str(), false)) return true;
+    else if (spotifyHttp == 429) error = "Spotify rate limit. Wait and try again.";
+    else if (spotifyHttp == 403 || spotifyHttp == 404)
+        error = "Spotify denied access. Try your own playlist or search.";
+    else if (spotifyHttp == 401 || spotifyHttp == 0)
+        error = "Check Wi-Fi and sign in to Spotify again.";
+    else error = "Spotify request failed. Check Wi-Fi and retry.";
+    return false;
+}
+
 }  // namespace
+
+bool signedIn() { return spotifySignedIn(); }
+
+bool playlists(int offset, std::vector<Playlist>& items, bool& more, std::string& error) {
+    items.clear();
+    error.clear();
+    more = false;
+    std::string url = "https://api.spotify.com/v1/me/playlists?limit=" + std::to_string(catalog::pageSize) +
+                      "&offset=" + std::to_string(offset < 0 ? 0 : offset);
+    if (!catalogGet(url, error)) return false;
+    if (catalog::playlistPage(httpBuf, items, more)) return true;
+    error = "Could not read playlists. Retry or use search.";
+    return false;
+}
+
+bool tracks(int era, const std::string& genre, const std::string& playlistId,
+            std::vector<Track>& items, std::string& error) {
+    items.clear();
+    error.clear();
+    bool playlist = !playlistId.empty();
+    std::string url = "https://api.spotify.com/v1/";
+    if (playlist) {
+        if (!catalog::validId(playlistId)) {
+            error = "Select a Spotify playlist again.";
+            return false;
+        }
+        url += "playlists/" + playlistId + "/items?";
+    } else {
+        std::string q = catalog::searchQuery(era, genre);
+        std::vector<char> encoded(q.size() * 3 + 1);
+        urlEncode(q.c_str(), encoded.data(), encoded.size());
+        url += "search?type=track&q=";
+        url += encoded.data();
+        url += "&";
+    }
+    url += "limit=" + std::to_string(catalog::pageSize) + "&offset=";
+    bool more = true;
+    for (int page = 0; page < 6 && more && items.size() < catalog::maxTracks; ++page) {
+        if (!catalogGet(url + std::to_string(page * catalog::pageSize), error) ||
+            !catalog::trackPage(httpBuf, playlist, era, items, more)) {
+            if (error.empty()) error = "Could not read Spotify tracks. Try another selection.";
+            items.clear();
+            return false;
+        }
+    }
+    if (items.size() >= 4) return true;
+    error = playlist ? "Need 4 tracks. Change playlist or widen the era."
+                     : "Need 4 tracks. Widen the era or genre.";
+    items.clear();
+    return false;
+}
+
+bool image(const Track& track, bool portrait, uint8_t* buffer, size_t capacity, size_t& size) {
+    size = 0;
+    if (!buffer || !capacity) return false;
+    std::string url = track.cover;
+    if (portrait) {
+        std::string error;
+        if (!catalog::validId(track.artistId) ||
+            !catalogGet("https://api.spotify.com/v1/artists/" + track.artistId, error)) return false;
+        JsonDocument doc;
+        if (deserializeJson(doc, httpBuf)) return false;
+        url = catalog::artwork(doc["images"].as<JsonArrayConst>());
+    }
+    size_t got = 0;
+    if (url.compare(0, 8, "https://") || https(url.c_str(), "GET", "", "", "", &got) != 200 ||
+        got > capacity || got + 1 >= HTTP_CAP || !imageBytes((const uint8_t*)httpBuf, got)) return false;
+    memcpy(buffer, httpBuf, got);
+    size = got;
+    return true;
+}
+
+bool startTrack(const Track& track, const std::string& roomId) {
+    if (roomId.empty() || !catalog::validId(track.id)) return false;
+    Item item = {};
+    item.kind = Kind::Track;
+    strlcpy(item.id, track.id.c_str(), sizeof(item.id));
+    strlcpy(item.title, track.title.c_str(), sizeof(item.title));
+    char uri[160], meta[1200], fallbackUri[160], fallbackMeta[1200];
+    if (!spotifyDidl(item, uri, sizeof(uri), meta, sizeof(meta), false) ||
+        !spotifyDidl(item, fallbackUri, sizeof(fallbackUri), fallbackMeta, sizeof(fallbackMeta), true)) return false;
+    // The favorite URI's query separators must be escaped inside the DIDL <res> text.
+    std::string fallback(fallbackMeta);
+    char escaped[200];
+    xmlEscape(fallbackUri, escaped, sizeof(escaped));
+    size_t at = fallback.find(fallbackUri);
+    if (at != std::string::npos) fallback.replace(at, strlen(fallbackUri), escaped);
+    return sonos::startClip(roomId.c_str(), item.id, uri, meta, fallbackUri, fallback.c_str());
+}
 
 void begin() {
     mu = xSemaphoreCreateMutex();

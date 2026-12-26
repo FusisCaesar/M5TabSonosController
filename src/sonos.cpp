@@ -1,4 +1,6 @@
 #include "sonos.h"
+#include "catalog.h"
+#include "clip_identity.h"
 
 #include <HTTPClient.h>
 #include <Preferences.h>
@@ -363,7 +365,9 @@ class RespSink : public Stream {
 };
 
 template <typename F>
-bool invoke(const char* ip, const char* path, const char* service, const char* action, F fill) {
+bool invoke(const char* ip, const char* path, const char* service, const char* action, F fill,
+            bool* rejected = nullptr) {
+    if (rejected) *rejected = false;
     if (!soapBuf || !resp || !ip || !strchr(ip, '.')) return false;
     w.reset(soapBuf, SOAP_CAP);
     w.s("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
@@ -432,6 +436,8 @@ bool invoke(const char* ip, const char* path, const char* service, const char* a
                 trim(err);
             }
         }
+        // A lost AddURIToQueue reply can still mean the item was added.
+        if (rejected) *rejected = (code == 500 || code == 200) && strstr(resp, "Fault>") && err[0];
         snprintf(lastErr, sizeof(lastErr), "%s %d%s%s", action, code, err[0] ? " " : "", err);
         Serial.printf("[sonos] %s HTTP %d%s%s\n", action, code, err[0] ? " error " : "", err);
         return false;
@@ -486,7 +492,7 @@ bool setUri(const char* ip, const char* uri, const char* meta) {
     return ok;
 }
 
-bool addQueue(const char* ip, const char* uri, const char* meta) {
+bool addQueue(const char* ip, const char* uri, const char* meta, bool* rejected = nullptr) {
     const char* use = meta && meta[0] ? meta : "";
     if (!use[0]) {
         minimalDidl(uri, "");
@@ -498,6 +504,14 @@ bool addQueue(const char* ip, const char* uri, const char* meta) {
         el("EnqueuedURIMetaData", use);
         el("DesiredFirstTrackNumberEnqueued", "0");
         el("EnqueueAsNext", "0");
+    }, rejected);
+}
+
+bool seekQueueTrack(const char* ip, const char* pos) {
+    return invoke(ip, AVT_PATH, AVT, "Seek", [&] {
+        el("InstanceID", "0");
+        el("Unit", "TRACK_NR");
+        el("Target", pos);
     });
 }
 
@@ -603,7 +617,7 @@ void publishRooms() {
     unlock();
 }
 
-bool parseGroups(char* xml) {
+bool parseGroups(char* xml, bool visibleOnly) {
     Room scratch[MAX_ROOMS];
     int n = 0;
     char* p = xml;
@@ -621,6 +635,12 @@ bool parseGroups(char* xml) {
         while (m < end && n < MAX_ROOMS) {
             char* mem = strstr(m, "<ZoneGroupMember ");
             if (!mem || mem >= end) break;
+            char* gt = strchr(mem, '>');
+            m = gt ? gt + 1 : mem + 18;
+            // Bonded speakers (e.g. the other half of a stereo pair) aren't rooms.
+            char invisible[8];
+            if (visibleOnly && attr(mem, "Invisible", invisible, sizeof(invisible)) && !strcmp(invisible, "1"))
+                continue;
             Room& r = scratch[n];
             memset(&r, 0, sizeof(r));
             attr(mem, "UUID", r.uuid, sizeof(r.uuid));
@@ -631,8 +651,6 @@ bool parseGroups(char* xml) {
             strlcpy(r.group, coordId, sizeof(r.group));
             r.coordinator = strcmp(r.uuid, coordId) == 0;
             if (r.uuid[0] && r.ip[0]) n++;
-            char* gt = strchr(mem, '>');
-            m = gt ? gt + 1 : mem + 18;
         }
         p = end + 12;
     }
@@ -654,7 +672,7 @@ bool parseGroups(char* xml) {
     return true;
 }
 
-bool getZone(const char* ip) {
+bool getZone(const char* ip, bool visibleOnly = false) {
     if (!invoke(ip, ZGT_PATH, ZGT, "GetZoneGroupState", [] {})) return false;
     const char* a = nullptr;
     const char* b = nullptr;
@@ -665,7 +683,7 @@ bool getZone(const char* ip) {
     resp[n] = 0;
     xmlUnescape(resp);
     if (strstr(resp, "&lt;")) xmlUnescape(resp);
-    return parseGroups(resp);
+    return parseGroups(resp, visibleOnly);
 }
 
 bool transportState(const char* ip, char* state, size_t cap) {
@@ -1959,11 +1977,7 @@ bool queueAndPlay(Room* c, const char* uri, const char* meta, bool playNow) {
     char queueUri[96];
     snprintf(queueUri, sizeof(queueUri), "x-rincon-queue:%s#0", c->uuid);
     auto seekPos = [&]() {
-        bool sought = invoke(c->ip, AVT_PATH, AVT, "Seek", [&] {
-            el("InstanceID", "0");
-            el("Unit", "TRACK_NR");
-            el("Target", pos);
-        });
+        bool sought = seekQueueTrack(c->ip, pos);
         Serial.printf("[sonos] seek %s %d\n", pos, sought);
         return sought;
     };
@@ -2046,12 +2060,7 @@ void playFavorite(int index) {
             snprintf(playUri, sizeof(playUri), "x-rincon-cpcontainer:%s", activeListId);
             ok = setUri(c->ip, playUri, "");
         }
-        ok = ok && invoke(c->ip, AVT_PATH, AVT, "Seek", [&] {
-                    el("InstanceID", "0");
-                    el("Unit", "TRACK_NR");
-                    el("Target", num);
-                }) &&
-            avt(c->ip, "Play");
+        ok = ok && seekQueueTrack(c->ip, num) && avt(c->ip, "Play");
         if (!ok) setStatus("Could not play that track");
         else {
             lock();
@@ -2396,7 +2405,138 @@ void drain() {
     while (q && xQueueReceive(q, &cmd, 0) == pdTRUE) handle(cmd);
 }
 
+// Groovebolt owns the network worker instead of loop(). Keep a target for
+// verification/cleanup, not a cached playback state or a pointer into rooms.
+struct ClipTarget {
+    char room[40];
+    char coordinator[40];
+    char ip[16];
+    char queue[64];
+    char id[23];
+    uint32_t number;
+};
+ClipTarget clip{};
+
+bool refreshClipRooms(const char* roomId) {
+    if (!published.ready || WiFi.status() != WL_CONNECTED) return false;
+    // A cached address is only a discovery hint. Never act on a stale topology.
+    const Room* hint = findRoom(roomId);
+    if (hint && getZone(hint->ip, true)) return true;
+    char ip[16];
+    return ssdp(ip, sizeof(ip)) && getZone(ip, true);
+}
+
+const Room* clipCoordinator(const char* roomId) {
+    const Room* selected = findRoom(roomId);
+    const Room* leader = selected ? findRoom(selected->group) : nullptr;
+    return leader && leader->coordinator ? leader : nullptr;
+}
+
+bool readClipQueue(bool& selected) {
+    if (!avt(clip.ip, "GetMediaInfo")) return false;
+    const char *start, *end;
+    if (!findTag(resp, "CurrentURI", &start, &end)) return false;
+    // A local queue URI contains only the coordinator UUID and the #0 suffix.
+    selected = size_t(end - start) == strlen(clip.queue) && !memcmp(start, clip.queue, end - start);
+    return true;
+}
+
+bool readClipPosition(bool& matches) {
+    if (!avt(clip.ip, "GetPositionInfo")) return false;
+    char number[16], uri[512];
+    copyTag(resp, "Track", number, sizeof(number));
+    copyTag(resp, "TrackURI", uri, sizeof(uri));
+    matches = clip_identity::matches(clip.number, clip.id, number, uri);
+    return true;
+}
+
 }  // namespace
+
+bool scanRooms(std::vector<Zone>& zones) {
+    zones.clear();
+    if (!refreshClipRooms(nullptr)) return false;
+    for (int i = 0; i < roomCount; ++i) {
+        const Room& r = rooms[i];
+        if (!r.coordinator || findRoom(r.uuid) != &r) continue;
+        std::string name = r.name[0] ? r.name : r.uuid;
+        int peers = groupPeers(&r);
+        if (peers) name += " (+" + std::to_string(peers) + ")";
+        for (int j = 0; j < roomCount; ++j) {
+            if (j != i && rooms[j].coordinator && !strcmp(r.name, rooms[j].name)) {
+                name += std::string(" · ") + r.ip;
+                break;
+            }
+        }
+        zones.push_back({r.uuid, name});
+    }
+    return !zones.empty();
+}
+
+bool startClip(const char* roomId, const char* trackId, const char* uri, const char* meta,
+               const char* fallbackUri, const char* fallbackMeta) {
+    clip = {};
+    if (!roomId || !*roomId || !clip_identity::spotifyTrack(uri, trackId) ||
+        !meta || !*meta || !refreshClipRooms(roomId)) return false;
+    const Room* c = clipCoordinator(roomId);
+    if (!c) return false;
+    strlcpy(clip.room, roomId, sizeof(clip.room));
+    strlcpy(clip.coordinator, c->uuid, sizeof(clip.coordinator));
+    strlcpy(clip.ip, c->ip, sizeof(clip.ip));
+    strlcpy(clip.id, trackId, sizeof(clip.id));
+    snprintf(clip.queue, sizeof(clip.queue), "x-rincon-queue:%s#0", c->uuid);
+
+    bool onQueue, rejected;
+    if (!readClipQueue(onQueue)) return false;
+    if (!addQueue(clip.ip, uri, meta, &rejected)) {
+        if (!rejected || !clip_identity::spotifyTrack(fallbackUri, trackId) ||
+            !fallbackMeta || !*fallbackMeta || !addQueue(clip.ip, fallbackUri, fallbackMeta)) return false;
+    }
+    char pos[16], count[16];
+    copyTag(resp, "FirstTrackNumberEnqueued", pos, sizeof(pos));
+    copyTag(resp, "NumTracksAdded", count, sizeof(count));
+    uint32_t number = clip_identity::queueNumber(pos);
+    if (!number || clip_identity::queueNumber(count) != 1) return false;
+    if (!onQueue && !setUri(clip.ip, clip.queue, "")) return false;
+
+    // Seek can start audio on an already playing queue, even if the Seek or
+    // Play reply is lost. Arm guarded cleanup before either command.
+    clip.number = number;
+    if (seekQueueTrack(clip.ip, pos) && avt(clip.ip, "Play")) return true;
+    pauseClip();
+    return false;
+}
+
+bool clipPlaying() {
+    bool matches, onQueue;
+    char state[32];
+    return clip.number && readClipPosition(matches) && matches && readClipQueue(onQueue) && onQueue &&
+           transportState(clip.ip, state, sizeof(state)) && !strcmp(state, "PLAYING");
+}
+
+bool pauseClip() {
+    if (!clip.number) return true;
+    // Recheck the actual room and queue, even when startup never reached
+    // PLAYING. Do not follow a regrouped room to somebody else's transport.
+    if (!getZone(clip.ip, true)) return false;
+    const Room* c = clipCoordinator(clip.room);
+    bool same = c && !strcmp(c->uuid, clip.coordinator) && !strcmp(c->ip, clip.ip);
+    if (same && !readClipQueue(same)) return false;
+    if (same) {
+        char state[32];
+        if (!transportState(clip.ip, state, sizeof(state))) return false;
+        if (!strcmp(state, "PLAYING") || !strcmp(state, "TRANSITIONING")) {
+            // Seek can already have moved the transport while Play is pending.
+            // Make the exact position check the last request before Pause.
+            bool matches;
+            if (!readClipPosition(matches)) return false;
+            if (matches && !avt(clip.ip, "Pause")) return false;
+        }
+    }
+    // A mismatching song or room also ends ownership. Only a failed network
+    // operation leaves a target for a subsequent, fully revalidated retry.
+    clip = {};
+    return true;
+}
 
 bool enqueue(const char* uri, const char* meta, bool playNow) {
     Room* c = transportRoom();

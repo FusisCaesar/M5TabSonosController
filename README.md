@@ -6,6 +6,8 @@ A desk controller for the [M5Stack Tab5](https://docs.m5stack.com/en/core/Tab5) 
 
 > **Status:** a hobby project that works well on the author's unit. It has been tested on one Tab5 and one Sonos system. Expect rough edges, and please open an issue if you find one.
 
+Looking for the music game? [Groovebolt](groovebolt/README.md) is separate experimental firmware for solo or two-Tab5 play, with Spotify + Sonos, a built-in demo and microSD packs. Read its [setup and Spotify restrictions](groovebolt/README.md#groovebolt-for-tab5) first. The controller installer below does not install the game.
+
 I built this because I wanted an independent way to control the music in my home, without a phone or a television in the middle. Something that is always ready, and dedicated to this.
 
 I like listening to YouTube music sets, and I could not find anything that did the job. This build is where those frustrations got solved. I hope other people find it useful.
