@@ -7,8 +7,9 @@
 namespace game {
 
 enum class Mode : uint8_t { Timeline, Artist, Cover, Keyboard };
-enum class Scene { Home, Pair, Connecting, Setup, Loading, Countdown, Playing, Results, Final, Lost };
-enum class Action { None, Host, Join, Solo, Back, Era, Genre, ToggleMode, Ready, Start, Pick, Key, Submit, Next, Again };
+enum class Scene { Home, Pair, Connecting, Setup, Loading, Countdown, Playing, Results, Final, Lost, Source };
+enum class Action { None, Host, Join, Solo, Back, Era, Genre, ToggleMode, Ready, Start, Pick, Key, Submit,
+                    Next, Again, Spotify, Room, Playlist, Search, Scan };
 constexpr int artSize = 120;
 constexpr int roundCount = 4;
 constexpr int tieMs = 100;
@@ -46,6 +47,8 @@ struct Answer {
 struct View {
     Scene scene = Scene::Home;
     bool guest = false, solo = false, ready = false, demo = true;
+    bool streaming = false, busy = false;
+    std::string room, playlist;
     std::string status;
     Config config;
     int available = 0;

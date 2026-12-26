@@ -105,12 +105,34 @@ void home(const View& v) {
     record(team[0]);
     label("MUSIC DUEL   /   4 ROUNDS", 46, 94, 620, gold, fontUi, 1, true);
     label("Groovebolt", 40, 193, 650, paper, fontTitle, 2.35f, true);
-    label("Host on one Tab5, join on the other.", 46, 320, 655, paper, fontBrowse, 1, true);
-    label("Direct Wi-Fi. No phone needed.", 46, 378, 650, muted, fontBrowseBody, 1, true);
+    label("Host on one Tab5, join on the other.", 46, 289, 655, paper, fontBrowse, 1, true);
+    button({40, 350, 644, 110}, "Spotify + Sonos", Action::Spotify, 0, gold, bg);
     status(v, 516);
-    button({40, 574, 388, 110}, "Host", Action::Host, 0, team[0], bg);
+    button({40, 574, 388, 110}, "Offline host", Action::Host, 0, team[0], bg);
     button({446, 574, 388, 110}, "Join", Action::Join, 0, team[1], bg);
-    button({852, 574, 388, 110}, "Solo", Action::Solo);
+    button({852, 574, 388, 110}, "Offline solo", Action::Solo);
+}
+
+void source(const View& v) {
+    label("Spotify + Sonos", 40, 60, 1200, gold, fontTitle);
+    bool ready = !v.busy && !v.room.empty();
+    button({40, 122, 800, 106}, v.room.empty() ? "Sonos room" : "Room: " + v.room + "   >",
+           ready ? Action::Room : Action::None);
+    button({860, 122, 380, 106}, "Rescan", v.busy ? Action::None : Action::Scan);
+    button({40, 246, 800, 106}, v.playlist.empty() ? "My playlists   >" : v.playlist + "   >",
+           ready ? Action::Playlist : Action::None, 0, v.playlist.empty() ? panel : dim[1], paper);
+    button({860, 246, 380, 106}, "Search", ready ? Action::Search : Action::None,
+           0, v.playlist.empty() ? dim[1] : panel, paper);
+    string era = v.config.era ? to_string(v.config.era) + "s" : "All eras";
+    button({40, 370, 590, 106}, era + "   >", ready ? Action::Era : Action::None);
+    button({650, 370, 590, 106}, v.playlist.empty() ? string(genres[v.config.genre]) + "   >" : "Playlist genres",
+           ready && v.playlist.empty() ? Action::Genre : Action::None);
+    status(v, 525, "Tap to cycle. Playback interrupts the room and adds to its queue.");
+    back();
+    button({446, 574, 388, 110}, "Host", ready ? Action::Host : Action::None, 0,
+           ready ? team[0] : panel, ready ? bg : muted);
+    button({852, 574, 388, 110}, "Solo", ready ? Action::Solo : Action::None, 0,
+           ready ? team[1] : panel, ready ? bg : muted);
 }
 
 void pairGuest(const View& v) {
@@ -132,14 +154,15 @@ void setup(const View& v) {
     uint16_t accent = team[v.guest];
     label(v.solo ? "Solo setup" : v.guest ? "Tide  /  Guest" : "Ember  /  Host",
           40, 65, 630, accent, fontTitle, 1.15f, true);
-    label(to_string(v.available) + " songs available   /   " + (v.demo ? "Demo" : "SD card"),
+    label(to_string(v.available) + " songs available   /   " + (v.streaming ? "Spotify" : v.demo ? "Demo" : "SD card"),
           702, 65, 538, paper, fontUi);
     label("ERA", 40, 143, 590, muted, fontUi);
     label("GENRE", 650, 143, 590, muted, fontUi);
     string era = v.config.era ? to_string(v.config.era) + "s" : "All eras";
-    string suffix = v.guest ? "" : "   >";
-    button({40, 174, 590, 106}, era + suffix, v.guest ? Action::None : Action::Era);
-    button({650, 174, 590, 106}, genres[v.config.genre] + suffix, v.guest ? Action::None : Action::Genre);
+    bool fixed = v.guest || v.streaming;
+    string suffix = fixed ? "" : "   >";
+    button({40, 174, 590, 106}, era + suffix, fixed ? Action::None : Action::Era);
+    button({650, 174, 590, 106}, genres[v.config.genre] + suffix, fixed ? Action::None : Action::Genre);
     label(v.guest ? "ROUND MODES" : "TAP TO TOGGLE MODES", 40, 332, 1200, muted, fontUi);
     for (int i = 0; i < 4; ++i) {
         bool on = v.config.modes & (1 << i);
@@ -272,7 +295,7 @@ void playing(const View& v) {
 void results(const View& v) {
     scoreboard(v);
     artwork(v.art, 48, 125, 120);
-    label("CORRECT ANSWER", 206, 134, 1034, gold, fontUi, 1, true);
+    label(v.streaming ? "CORRECT ANSWER   /   Spotify" : "CORRECT ANSWER", 206, 134, 1034, gold, fontUi, 1, true);
     label(v.solution, 206, 188, 1034, paper, fontTitle, 1, true);
     label(v.credit, 206, 239, 1034, muted, fontBody, 1, true);
     for (int i = 0; i < (v.solo ? 1 : 2); ++i) {
@@ -287,6 +310,7 @@ void results(const View& v) {
     }
     status(v, 539);
     if (v.guest) label("Waiting for the host", 40, 632, 1200, team[1]);
+    else if (v.busy) label("Ending clip...", 40, 632, 1200, muted);
     else button({40, 578, 1200, 106}, v.round + 1 == roundCount ? "Final scores" : "Next round",
                 Action::Next, 0, team[0], bg);
 }
@@ -328,6 +352,7 @@ void draw(const game::View& v) {
     canvas.fillSprite(bg);
     switch (v.scene) {
         case Scene::Home: home(v); break;
+        case Scene::Source: source(v); break;
         case Scene::Pair: pairGuest(v); break;
         case Scene::Connecting:
         case Scene::Lost:
@@ -337,7 +362,7 @@ void draw(const game::View& v) {
                   v.scene == Scene::Loading ? "Loading round..." : "Connecting...",
                   40, 324, 1200, paper, fontTitle, 1.5f);
             status(v, 435);
-            if (v.scene != Scene::Loading) back();
+            if (v.scene != Scene::Loading || v.streaming) back();
             break;
         case Scene::Setup: setup(v); break;
         case Scene::Countdown:

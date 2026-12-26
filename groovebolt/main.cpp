@@ -1,5 +1,6 @@
 #include "board.h"
 #include "media.h"
+#include "online.h"
 #include "screen.h"
 #include "session.h"
 
@@ -19,6 +20,7 @@ WiFiServer server(port, 1);
 WiFiClient peer;
 uint16_t* pixels = nullptr;
 bool audioOk = false;
+bool streaming = false, closing = false;
 
 class Tablet : public Device {
 public:
@@ -30,10 +32,14 @@ public:
     }
 
     bool load(const Song& song, Mode mode, uint16_t* art) override {
+        if (streaming) return online::prepare(song, mode, art);
         return media::prepare(song, mode, art);
     }
 
+    Remote remote() override { return online::progress(); }
+
     bool sound(bool play) override {
+        if (streaming) return online::sound(play);
         if (play) return media::play();
         media::stop();
         return true;
@@ -52,18 +58,19 @@ void disconnect() {
     linked = false;
     peer.stop();
     server.end();
-    WiFi.mode(WIFI_OFF);
+    closing = streaming;
+    if (!closing) WiFi.mode(WIFI_OFF);
     received = 0;
 }
 
 void start(Action role) {
-    if (role != Action::Join && !audioOk) return session.lost("Speaker unavailable. Restart the host.");
+    if (role != Action::Join && !audioOk && !streaming) return session.lost("Speaker unavailable. Restart the host.");
     view.guest = role == Action::Join;
     view.scene = Scene::Connecting;
-    view.status = view.guest ? "Joining Ember..." : "Reading music library...";
+    view.status = view.guest ? "Joining Ember..." : streaming ? "Starting game..." : "Reading music library...";
     screen::draw(view);
-    if (!view.guest) media::library(session.songs);
-    if (role == Action::Solo) return session.connected(false, true, pixels);
+    if (!view.guest && !streaming) media::library(session.songs);
+    if (role == Action::Solo) return session.connected(false, true, pixels, streaming, view.config);
 
     WiFi.persistent(false);
     if (view.guest) {
@@ -73,9 +80,16 @@ void start(Action role) {
         view.typed.clear();
         joiningSince = tablet.now();
     } else {
-        WiFi.mode(WIFI_AP);
+        WiFi.mode(streaming ? WIFI_AP_STA : WIFI_AP);
+        // Keep the game network separate from the speaker LAN. The guest
+        // connects to the gateway supplied by DHCP, never to the STA IP.
+        IPAddress gateway(192, 168, 247, 1);
+        if (streaming && WiFi.localIP()[0] == 192) gateway = IPAddress(172, 28, 247, 1);
+        if (!WiFi.softAPConfig(gateway, gateway, IPAddress(255, 255, 255, 0)))
+            return session.lost("Cannot configure Wi-Fi room.");
         auto code = std::to_string(10000000 + esp_random() % 90000000);
-        if (!WiFi.softAP(ssid, code.c_str(), 1, 0, 1)) return session.lost("Cannot create Wi-Fi room.");
+        if (!WiFi.softAP(ssid, code.c_str(), streaming ? WiFi.channel() : 1, 0, 1))
+            return session.lost("Cannot create Wi-Fi room.");
         server.begin();
         view.status = "On Tide tap Join, then enter " + code;
     }
@@ -92,10 +106,17 @@ void connectPeer() {
     } else {
         peer = server.accept();
         if (!peer) return;
+        if (streaming) {
+            auto ip = peer.remoteIP(), ap = WiFi.softAPIP();
+            if (ip[0] != ap[0] || ip[1] != ap[1] || ip[2] != ap[2]) {
+                peer.stop();
+                return;
+            }
+        }
     }
     peer.setNoDelay(true);
     linked = true;
-    session.connected(view.guest, false, pixels);
+    session.connected(view.guest, false, pixels, streaming, view.config);
 }
 
 // TCP may split a frame anywhere. Only the guest accepts artwork, and only
@@ -125,18 +146,25 @@ void receive() {
 }
 
 void handle(Event e, int64_t at) {
-    if (e.action == Action::None) return;
+    if (closing || e.action == Action::None || (view.scene == Scene::Home && view.busy)) return;
     if (e.action == Action::Back) {
         media::stop();
         disconnect();
         view = {};
         session.dirty = true;
     } else if (view.scene == Scene::Home) {
-        if (e.action == Action::Join) {
+        if (e.action == Action::Spotify) {
+            streaming = true;
+            online::input(view, e.action);
+            session.dirty = true;
+        } else if (e.action == Action::Join) {
             view.scene = Scene::Pair;
             view.guest = true;
             session.dirty = true;
         } else start(e.action);
+    } else if (view.scene == Scene::Source) {
+        online::input(view, e.action);
+        session.dirty = true;
     } else if (view.scene == Scene::Pair) {
         if (e.action == Action::Key) {
             if (e.value == 8 && !view.typed.empty()) view.typed.pop_back();
@@ -162,6 +190,7 @@ void setup() {
         while (true) delay(1000);
     }
     audioOk = media::begin();
+    online::begin();
     if (!audioOk) view.status = "No speaker found. Join as guest.";
 }
 
@@ -175,6 +204,20 @@ void loop() {
     if (t.wasPressed()) {
         auto at = tablet.now();
         handle(screen::tap(t.x, t.y), at);
+    }
+    if (closing) {
+        if (online::close()) {
+            WiFi.mode(WIFI_OFF);
+            closing = streaming = false;
+            if (view.scene == Scene::Home) view.status.clear();
+            session.dirty = true;
+        } else if (view.scene == Scene::Home) view.status = "Finishing network request...";
+    } else if (view.scene == Scene::Home) {
+        if (online::provision(view)) session.dirty = true;
+    } else if (view.scene == Scene::Source && view.busy && online::progress() != Remote::Pending) {
+        auto role = online::poll(view, session.songs);
+        session.dirty = true;
+        if (role != Action::None) start(role);
     }
     if (!linked && view.scene == Scene::Connecting) connectPeer();
     if (linked || view.solo) {

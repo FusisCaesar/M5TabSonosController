@@ -225,6 +225,20 @@ bool boundedJpeg(const uint8_t* p, size_t size) {
     return false;
 }
 
+bool decode(M5Canvas& canvas, const uint8_t* bytes, size_t n) {
+    if (!bytes) return false;
+    canvas.fillSprite(TFT_BLACK);
+    constexpr auto fit = lgfx::v1::textdatum::middle_center;
+    if (n >= 33 && !memcmp(bytes, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16)) {
+        uint32_t w = __builtin_bswap32(le32(bytes + 16));
+        uint32_t h = __builtin_bswap32(le32(bytes + 20));
+        return w && h && w <= 2048 && h <= 2048 &&
+               canvas.drawPng(bytes, n, 0, 0, game::artSize, game::artSize, 0, 0, 0.0f, 0.0f, fit);
+    }
+    return boundedJpeg(bytes, n) &&
+           canvas.drawJpg(bytes, n, 0, 0, game::artSize, game::artSize, 0, 0, 0.0f, 0.0f, fit);
+}
+
 bool loadArt(M5Canvas& canvas, int id, bool portrait) {
     char path[48];
     snprintf(path, sizeof(path), "/groovebolt/%d%s.jpg", id, portrait ? "-artist" : "");
@@ -234,10 +248,7 @@ bool loadArt(M5Canvas& canvas, int id, bool portrait) {
     if (!n || n > 512 * 1024) return false;
     auto jpg = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM));
     if (!jpg) return false;
-    canvas.fillSprite(TFT_BLACK);
-    bool ok = f.read(jpg, n) == n && boundedJpeg(jpg, n)
-        && canvas.drawJpg(jpg, n, 0, 0, game::artSize, game::artSize, 0, 0,
-                          0.0f, 0.0f, lgfx::v1::textdatum::middle_center);
+    bool ok = f.read(jpg, n) == n && decode(canvas, jpg, n);
     heap_caps_free(jpg);
     return ok;
 }
@@ -281,7 +292,8 @@ void illustrate(M5Canvas& c, const game::Song& song, bool portrait) {
     c.drawString(initials, 60, y);
 }
 
-bool makeArt(const game::Song& song, game::Mode mode, uint16_t* art) {
+bool makeArt(const game::Song& song, game::Mode mode, uint16_t* art,
+             bool remote = false, const uint8_t* jpg = nullptr, size_t length = 0) {
     M5Canvas canvas;
     canvas.setColorDepth(16);
     canvas.setPsram(true);
@@ -289,7 +301,8 @@ bool makeArt(const game::Song& song, game::Mode mode, uint16_t* art) {
     auto pixels = reinterpret_cast<const uint8_t*>(canvas.getBuffer());
     if (!pixels) return false;
     bool portrait = mode == game::Mode::Artist;
-    if (song.mediaId < 0 || !loadArt(canvas, song.mediaId, portrait)) illustrate(canvas, song, portrait);
+    bool loaded = remote ? decode(canvas, jpg, length) : song.mediaId > 0 && loadArt(canvas, song.mediaId, portrait);
+    if (!loaded) illustrate(canvas, song, portrait);
     // M5Canvas stores 16-bit pixels high byte first; the wire/UI buffer is native.
     for (int i = 0; i < game::artSize * game::artSize; ++i)
         art[i] = (pixels[2 * i] << 8) | pixels[2 * i + 1];
@@ -297,6 +310,10 @@ bool makeArt(const game::Song& song, game::Mode mode, uint16_t* art) {
 }
 
 } // namespace
+
+bool remoteArt(const game::Song& song, game::Mode mode, uint16_t* art, const uint8_t* jpg, size_t length) {
+    return makeArt(song, mode, art, true, jpg, length);
+}
 
 bool begin() {
     // Codec setup starts a task that also uses I2C. Do not hold the bus lock.

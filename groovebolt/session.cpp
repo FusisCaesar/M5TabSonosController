@@ -5,7 +5,7 @@
 namespace game {
 
 bool Packet::valid() const {
-    if (version != protocol || kind < Kind::Setup || kind > Kind::Beat) return false;
+    if (version != protocol || kind < Kind::Setup || kind > Kind::Wait) return false;
     for (auto& field : fields)
         if (field[sizeof(field) - 1]) return false;
     return true;
@@ -15,10 +15,13 @@ void Packet::set(int index, const std::string& text) {
     text.copy(fields[index], sizeof(fields[index]) - 1);
 }
 
-void Session::connected(bool guest, bool solo, uint16_t* artBuffer) {
+void Session::connected(bool guest, bool solo, uint16_t* artBuffer, bool streaming, Config source) {
     view = {};
     view.guest = guest;
     view.solo = solo;
+    view.streaming = streaming;
+    view.config = source;
+    waiting = Wait::None;
     view.art = pixels = artBuffer;
     view.scene = Scene::Connecting;
     view.status = "Waiting for game settings...";
@@ -29,6 +32,7 @@ void Session::connected(bool guest, bool solo, uint16_t* artBuffer) {
 }
 
 void Session::lost(const std::string& message) {
+    waiting = Wait::None;
     if (!view.guest) io.sound(false);
     view.scene = Scene::Lost;
     view.status = message;
@@ -59,6 +63,7 @@ void Session::setup() {
     p.data[2] = v.config.modes;
     p.data[3] = v.available;
     p.data[4] = v.demo;
+    p.data[5] = v.streaming;
     send(p);
 }
 
@@ -73,20 +78,35 @@ static void clearRound(View& v) {
 }
 
 void Session::prepare() {
-    ++serial;
     auto& v = view;
     auto& r = deck[v.round];
     clearRound(v);
     v.prompt = r.prompt;
     dirty = true;
+    if (v.streaming) {
+        Packet wait;
+        wait.kind = Kind::Wait;
+        send(wait);
+        if (v.scene == Scene::Lost) return;
+    }
+    ++serial;
     if (!io.load(songs[r.song], r.prompt.mode, pixels)) {
-        lost("Track unavailable. Check the WAV file and card.");
+        lost(v.streaming ? "Spotify track unavailable." : "Track unavailable. Check the WAV file and card.");
         return;
     }
-    if (v.solo) {
-        countdown(io.now() + 3000);
+    if (v.streaming) {
+        waiting = Wait::Artwork;
+        deadline = io.now() + 45000;
+        v.status = "Loading Spotify artwork...";
         return;
     }
+    sharePrompt();
+}
+
+void Session::sharePrompt() {
+    auto& v = view;
+    auto& r = deck[v.round];
+    if (v.solo) return clocksReady();
     Packet p;
     p.kind = Kind::Prepare;
     p.data[0] = v.round;
@@ -100,6 +120,42 @@ void Session::prepare() {
     samples = 0;
     bestRtt = 10000;
     probe();
+}
+
+void Session::clocksReady() {
+    if (!view.streaming) return arm();
+    // Playback is intentionally audible before GO. Do not start a timer from
+    // the Play request, or accept input while the speaker is buffering.
+    view.status = "Waiting for Sonos playback...";
+    dirty = true;
+    if (!io.sound(true)) return lost("Sonos could not start.");
+    waiting = Wait::Playback;
+    deadline = io.now() + 25000;
+}
+
+void Session::arm() {
+    countdown(io.now() + (view.streaming ? 2000 : 3000));
+    Packet p;
+    p.kind = Kind::Arm;
+    p.data[0] = int32_t(start + offset);
+    send(p);
+}
+
+void Session::pollRemote() {
+    Remote state = io.remote();
+    if (io.now() >= deadline) state = Remote::Failed;
+    if (state == Remote::Pending) return;
+    auto previous = waiting;
+    waiting = Wait::None;
+    if (previous == Wait::Pause) {
+        view.busy = false;
+        if (state != Remote::Ready) return lost("Pause not confirmed. Check the Sonos room.");
+        view.status.clear();
+        dirty = true;
+    } else if (state != Remote::Ready) {
+        lost(previous == Wait::Artwork ? "Could not prepare artwork." : "Sonos start not confirmed. Check speaker.");
+    } else if (previous == Wait::Artwork) sharePrompt();
+    else arm();
 }
 
 // The first probe follows the complete image on the same ordered connection.
@@ -124,8 +180,16 @@ void Session::countdown(int64_t when) {
 }
 
 void Session::results() {
-    io.sound(false);
     auto& v = view;
+    bool stopping = io.sound(false);
+    if (v.streaming) {
+        v.busy = stopping;
+        v.status = stopping ? "Pausing Sonos..." : "Check Sonos: pause not confirmed.";
+        if (stopping) {
+            waiting = Wait::Pause;
+            deadline = io.now() + 15000;
+        }
+    }
     auto& r = deck[v.round];
     auto& s = songs[r.song];
     score(v, r.solution);
@@ -160,6 +224,7 @@ void Session::receive(const Packet& p) {
         v.config = {d[0], d[1], d[2]};
         v.available = d[3];
         v.demo = d[4];
+        v.streaming = d[5];
         v.ready = false;
         v.scores[0] = v.scores[1] = 0;
         dirty = true;
@@ -169,6 +234,7 @@ void Session::receive(const Packet& p) {
         if (d[0] < 0 || d[0] >= roundCount || d[1] < 0 || d[1] > 3 || d[2] < 1000 || d[2] > 30000)
             return lost("Invalid round.");
         clearRound(v);
+        if (v.streaming) v.status = "Waiting for Sonos playback...";
         serial = p.serial;
         v.round = d[0];
         v.prompt.mode = Mode(d[1]);
@@ -181,7 +247,10 @@ void Session::receive(const Packet& p) {
     }
     if (p.serial != serial) return;
     if (v.guest) {
-        if (p.kind == Kind::Probe && v.scene == Scene::Loading) {
+        if (p.kind == Kind::Wait && (v.scene == Scene::Setup || v.scene == Scene::Results)) {
+            clearRound(v);
+            dirty = true;
+        } else if (p.kind == Kind::Probe && v.scene == Scene::Loading) {
             Packet reply;
             reply.kind = Kind::Reply;
             reply.data[0] = d[0];
@@ -203,6 +272,7 @@ void Session::receive(const Packet& p) {
                 v.scores[i] = d[4 + i];
             }
             v.scene = Scene::Results;
+            v.status.clear();
             dirty = true;
         } else if (p.kind == Kind::Final && v.scene == Scene::Results) {
             v.scene = Scene::Final;
@@ -213,7 +283,7 @@ void Session::receive(const Packet& p) {
     if (p.kind == Kind::Ready && v.scene == Scene::Setup) {
         v.ready = d[0];
         dirty = true;
-    } else if (p.kind == Kind::Reply && v.scene == Scene::Loading && d[0] == samples) {
+    } else if (p.kind == Kind::Reply && v.scene == Scene::Loading && waiting == Wait::None && d[0] == samples) {
         int64_t rtt = lastReceived - probeSent;
         if (rtt < bestRtt) {
             bestRtt = rtt;
@@ -221,11 +291,7 @@ void Session::receive(const Packet& p) {
         }
         if (++samples < 10) return probe();
         if (bestRtt > 80) return lost("Timing unstable. Move closer and rejoin.");
-        countdown(io.now() + 3000);
-        Packet arm;
-        arm.kind = Kind::Arm;
-        arm.data[0] = int32_t(start + offset);
-        send(arm);
+        clocksReady();
     } else if (p.kind == Kind::Armed && v.scene == Scene::Countdown) {
         armed = true;
     } else if (v.scene == Scene::Playing) {
@@ -252,6 +318,7 @@ void Session::input(Event e, int64_t touchTime, uint32_t seed) {
             return;
         }
         auto& c = v.config;
+        if (v.streaming && (e.action == Action::Era || e.action == Action::Genre)) return;
         if (e.action == Action::Era) c.era = !c.era ? 1960 : c.era >= 2020 ? 0 : c.era + 10;
         else if (e.action == Action::Genre) c.genre = (c.genre + 1) % genreCount;
         else if (e.action == Action::ToggleMode && e.value >= 0 && e.value < 4) c.modes ^= 1 << e.value;
@@ -293,7 +360,7 @@ void Session::input(Event e, int64_t touchTime, uint32_t seed) {
             p.data[0] = ms;
             send(p);
         }
-    } else if (!v.guest && v.scene == Scene::Results && e.action == Action::Next) {
+    } else if (!v.guest && !v.busy && v.scene == Scene::Results && e.action == Action::Next) {
         if (v.round + 1 < roundCount) {
             ++v.round;
             return prepare();
@@ -317,6 +384,10 @@ void Session::tick() {
             send(beat);
         }
     }
+    if (waiting != Wait::None && v.scene != Scene::Lost) {
+        pollRemote();
+        return;
+    }
     if (v.scene != Scene::Countdown && v.scene != Scene::Playing) return;
     v.elapsedMs = int(now - start);
     if (v.scene == Scene::Countdown) {
@@ -324,7 +395,7 @@ void Session::tick() {
         if (v.elapsedMs < 0) return;
         if (v.elapsedMs > 100) return lost("Start missed. Rejoin to sync.");
         v.scene = Scene::Playing;
-        if (!v.guest && !io.sound(true)) return lost("Audio did not start. Round cancelled.");
+        if (!v.guest && !v.streaming && !io.sound(true)) return lost("Audio did not start. Round cancelled.");
         dirty = true;
     }
     bool end = v.elapsedMs >= v.prompt.durationMs;
