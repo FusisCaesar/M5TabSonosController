@@ -7,7 +7,7 @@
 namespace game {
 
 enum class Mode : uint8_t { Timeline, Artist, Cover, Keyboard };
-enum class Scene { Home, Connecting, Setup, Loading, Countdown, Playing, Results, Final, Lost };
+enum class Scene { Home, Pair, Connecting, Setup, Loading, Countdown, Playing, Results, Final, Lost };
 enum class Action { None, Host, Join, Solo, Back, Era, Genre, ToggleMode, Ready, Start, Pick, Key, Submit, Next, Again };
 constexpr int artSize = 120;
 constexpr int roundCount = 4;
